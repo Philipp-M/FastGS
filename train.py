@@ -12,6 +12,7 @@
 import torch
 import numpy as np
 import os, random, time
+import signal
 from random import randint
 from lpipsPyTorch import lpips
 from utils.loss_utils import l1_loss
@@ -33,8 +34,33 @@ except ImportError:
 
 from utils.fast_utils import compute_gaussian_score_fastgs, sampling_cameras
 
+abort_signal_name = None
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, websockets):
+
+def request_abort(signum, frame):
+    global abort_signal_name
+    abort_signal_name = signal.Signals(signum).name
+
+
+def save_checkpoint(scene, gaussians, opt, iteration, suffix=""):
+    checkpoint_path = os.path.join(scene.model_path, f"chkpnt{iteration}{suffix}.pth")
+    print(f"\n[ITER {iteration}] Saving Checkpoint: {checkpoint_path}")
+    torch.save((gaussians.capture(opt.optimizer_type), iteration), checkpoint_path)
+
+
+def handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_abort):
+    print(f"\n[ITER {iteration}] Abort requested by {abort_signal_name}.")
+    if not save_on_abort and not checkpoint_on_abort:
+        return
+
+    if save_on_abort:
+        print(f"\n[ITER {iteration}] Saving Gaussians on abort")
+        scene.save(iteration)
+    if checkpoint_on_abort:
+        save_checkpoint(scene, gaussians, opt, iteration, suffix="_abort")
+
+
+def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, websockets, save_on_abort, checkpoint_on_abort):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type)
@@ -64,6 +90,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     bg = torch.rand((3), device="cuda") if opt.random_background else background
 
     for iteration in range(first_iter, opt.iterations + 1):
+        if abort_signal_name is not None:
+            handle_abort(scene, gaussians, opt, max(first_iter - 1, iteration - 1), save_on_abort, checkpoint_on_abort)
+            return False
 
         if websockets:
             if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(scene.getTrainCameras()):
@@ -118,6 +147,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+
+            if (iteration in checkpoint_iterations):
+                save_checkpoint(scene, gaussians, opt, iteration)
             
             optim_start.record()
             
@@ -133,13 +165,30 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                     # The multiview consistent densification of fastgs
                     importance_score, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt, DENSIFY=True)                    
-                    gaussians.densify_and_prune_fastgs(max_screen_size = size_threshold, 
+                    densify_stats = gaussians.densify_and_prune_fastgs(max_screen_size = size_threshold, 
                                                 min_opacity = opt.densify_prune_min_opacity,
                                                 extent = scene.cameras_extent, 
                                                 radii=radii,
                                                 args = opt,
                                                 importance_score = importance_score,
                                                 pruning_score = pruning_score)
+                    print(
+                        "\n[ITER {}] Densify/prune: total {} -> {} | cloned {} | split {} -> +{} -{} | pruned {} / {} candidates "
+                        "(low_opacity {}, big_screen {}, big_world {})".format(
+                            iteration,
+                            densify_stats["before"],
+                            densify_stats["after"],
+                            densify_stats["cloned"],
+                            densify_stats["split"],
+                            densify_stats["split_new"],
+                            densify_stats["split_removed_originals"],
+                            densify_stats["pruned"],
+                            densify_stats["prune_candidates"],
+                            densify_stats["low_opacity_candidates"],
+                            densify_stats["big_screen_candidates"],
+                            densify_stats["big_world_candidates"],
+                        )
+                    )
 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
@@ -151,9 +200,20 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 camlist = sampling_cameras(train_cameras, opt.fastgs_score_cameras)
 
                 _, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt)                    
-                gaussians.final_prune_fastgs(min_opacity = opt.final_prune_min_opacity,
+                final_prune_stats = gaussians.final_prune_fastgs(min_opacity = opt.final_prune_min_opacity,
                                              pruning_score = pruning_score,
                                              score_thresh = opt.final_prune_score_thresh)
+                print(
+                    "\n[ITER {}] Final prune: total {} -> {} | pruned {} "
+                    "(low_opacity {}, score {})".format(
+                        iteration,
+                        final_prune_stats["before"],
+                        final_prune_stats["after"],
+                        final_prune_stats["pruned"],
+                        final_prune_stats["low_opacity"],
+                        final_prune_stats["score"],
+                    )
+                )
         
             # Optimization step
             if iteration < opt.iterations:
@@ -170,9 +230,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             optim_time = optim_start.elapsed_time(optim_end)
             total_time += (iter_time + optim_time) / 1e3
 
+            if abort_signal_name is not None:
+                handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_abort)
+                return False
+
     # scene.save(iteration)
     print(f"Gaussian number: {gaussians._xyz.shape[0]}")
     print(f"Training time: {total_time}")
+    return True
     
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -254,6 +319,8 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[30_000])
     parser.add_argument("--start_checkpoint", type=str, default = None)
+    parser.add_argument("--checkpoint_on_abort", "--checkpoint-on-abort", action="store_true", default=False)
+    parser.add_argument("--save_on_abort", "--save-on-abort", action="store_true", default=False)
     parser.add_argument("--websockets", action='store_true', default=False)
     parser.add_argument("--benchmark_dir", type=str, default=None)
     args = parser.parse_args(sys.argv[1:])
@@ -266,9 +333,12 @@ if __name__ == "__main__":
 
     if(args.websockets):
         network_gui_ws.init(args.ip, args.port)
+    signal.signal(signal.SIGINT, request_abort)
+    signal.signal(signal.SIGTERM, request_abort)
+    signal.signal(signal.SIGABRT, request_abort)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     
-    training(
+    completed = training(
         lp.extract(args), 
         op.extract(args), 
         pp.extract(args), 
@@ -277,8 +347,13 @@ if __name__ == "__main__":
         args.checkpoint_iterations, 
         args.start_checkpoint, 
         args.debug_from, 
-        args.websockets
+        args.websockets,
+        args.save_on_abort,
+        args.checkpoint_on_abort
     )
 
     # All done
-    print("\nTraining complete.")
+    if completed:
+        print("\nTraining complete.")
+    else:
+        print("\nTraining aborted.")

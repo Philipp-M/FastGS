@@ -493,18 +493,28 @@ class GaussianModel:
         # We use this metric to further filter the candidates for densification, which is similar to taming 3dgs.
         metric_mask = importance_score > args.importance_thresh
 
+        before_count = self.get_xyz.shape[0]
+        clones_selected = torch.logical_and(metric_mask, all_clones).sum().item()
+        splits_selected = torch.logical_and(metric_mask, all_splits).sum().item()
+
         self.densify_and_clone_fastgs(metric_mask, all_clones)
         self.densify_and_split_fastgs(metric_mask, all_splits)
 
         prune_mask = (self.get_opacity < min_opacity).squeeze()
+        low_opacity_count = prune_mask.sum().item()
+        big_points_vs_count = 0
+        big_points_ws_count = 0
         if max_screen_size:
             big_points_vs = self.max_radii2D > max_screen_size
             big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
+            big_points_vs_count = big_points_vs.sum().item()
+            big_points_ws_count = big_points_ws.sum().item()
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
 
         scores = 1 - pruning_score 
         to_remove = torch.sum(prune_mask)
         remove_budget = int(0.5 * to_remove)
+        pruned_count = 0
 
         # The budget is not necessary for our method.
         if remove_budget:
@@ -515,6 +525,7 @@ class GaussianModel:
             sampled_indices = torch.multinomial(padded_importance, remove_budget, replacement=False)
             selected_pts_mask[sampled_indices] = True
             final_prune = torch.logical_and(prune_mask, selected_pts_mask)
+            pruned_count = final_prune.sum().item()
             self.prune_points(final_prune)
         
         opacities_new = inverse_sigmoid(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.8))
@@ -524,6 +535,20 @@ class GaussianModel:
         self.tmp_radii = None
 
         torch.cuda.empty_cache()
+        after_count = self.get_xyz.shape[0]
+        return {
+            "before": before_count,
+            "cloned": clones_selected,
+            "split": splits_selected,
+            "split_new": splits_selected * 2,
+            "split_removed_originals": splits_selected,
+            "prune_candidates": to_remove.item(),
+            "pruned": pruned_count,
+            "low_opacity_candidates": low_opacity_count,
+            "big_screen_candidates": big_points_vs_count,
+            "big_world_candidates": big_points_ws_count,
+            "after": after_count,
+        }
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
@@ -534,7 +559,19 @@ class GaussianModel:
         """Final-stage pruning: remove Gaussians based on opacity and multi-view consistency.
         In the final stage we remove Gaussians that have low opacity or that are flagged by
         our multi-view reconstruction consistency metric (provided as `pruning_score`)."""
+        before_count = self.get_xyz.shape[0]
         prune_mask = (self.get_opacity < min_opacity).squeeze() 
         scores_mask = pruning_score > score_thresh
         final_prune = torch.logical_or(prune_mask, scores_mask)
+        low_opacity_count = prune_mask.sum().item()
+        score_count = scores_mask.sum().item()
+        pruned_count = final_prune.sum().item()
         self.prune_points(final_prune)
+        after_count = self.get_xyz.shape[0]
+        return {
+            "before": before_count,
+            "low_opacity": low_opacity_count,
+            "score": score_count,
+            "pruned": pruned_count,
+            "after": after_count,
+        }

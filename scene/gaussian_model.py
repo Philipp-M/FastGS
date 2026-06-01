@@ -513,20 +513,30 @@ class GaussianModel:
 
         scores = 1 - pruning_score 
         to_remove = torch.sum(prune_mask)
-        remove_budget = int(0.5 * to_remove)
         pruned_count = 0
+        remove_budget = 0
 
         # The budget is not necessary for our method.
-        if remove_budget:
+        if to_remove:
             n_init_points = self.get_xyz.shape[0]
-            padded_importance = torch.zeros((n_init_points), dtype=torch.float32)
-            padded_importance[:scores.shape[0]] = 1 / (1e-6 + scores.squeeze())
-            selected_pts_mask = torch.zeros_like(padded_importance, dtype=bool, device="cuda")
-            sampled_indices = torch.multinomial(padded_importance, remove_budget, replacement=False)
-            selected_pts_mask[sampled_indices] = True
-            final_prune = torch.logical_and(prune_mask, selected_pts_mask)
-            pruned_count = final_prune.sum().item()
-            self.prune_points(final_prune)
+            scored_prune_mask = prune_mask.clone()
+            if scores.shape[0] < n_init_points:
+                scored_prune_mask[scores.shape[0]:] = False
+
+            candidate_indices = torch.nonzero(scored_prune_mask, as_tuple=False).squeeze(-1)
+            remove_budget = min(int(0.5 * candidate_indices.shape[0]), candidate_indices.shape[0])
+
+        if remove_budget:
+            candidate_weights = 1 / (1e-6 + scores.squeeze()[candidate_indices])
+            candidate_weights = torch.nan_to_num(candidate_weights, nan=0.0, posinf=1e6, neginf=0.0)
+            if candidate_weights.sum() > 0:
+                sampled_offsets = torch.multinomial(candidate_weights, remove_budget, replacement=False)
+                sampled_indices = candidate_indices[sampled_offsets]
+                selected_pts_mask = torch.zeros((self.get_xyz.shape[0]), dtype=bool, device="cuda")
+                selected_pts_mask[sampled_indices] = True
+                final_prune = torch.logical_and(prune_mask, selected_pts_mask)
+                pruned_count = final_prune.sum().item()
+                self.prune_points(final_prune)
         
         opacities_new = inverse_sigmoid(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.8))
         optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")

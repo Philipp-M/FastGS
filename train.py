@@ -50,8 +50,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
 
-    viewpoint_stack = scene.getTrainCameras().copy()
-    viewpoint_indices = list(range(len(viewpoint_stack)))
+    train_cameras = scene.getTrainCameras()
+    viewpoint_indices = list(range(len(train_cameras)))
 
     # record time
     optim_start = torch.cuda.Event(enable_timing=True)
@@ -82,12 +82,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             gaussians.oneupSHdegree()
 
         # Pick a random Camera
-        if not viewpoint_stack:
-            viewpoint_stack = scene.getTrainCameras().copy()
-            viewpoint_indices = list(range(len(viewpoint_stack)))
+        if not viewpoint_indices:
+            viewpoint_indices = list(range(len(train_cameras)))
         rand_idx = randint(0, len(viewpoint_indices) - 1)
-        viewpoint_cam = viewpoint_stack.pop(rand_idx)
-        _ = viewpoint_indices.pop(rand_idx)
+        viewpoint_cam = train_cameras[viewpoint_indices.pop(rand_idx)]
 
         # Render
         if (iteration - 1) == debug_from:
@@ -131,8 +129,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = opt.densify_prune_max_screen_size if iteration > opt.opacity_reset_interval else None
-                    my_viewpoint_stack = scene.getTrainCameras().copy()
-                    camlist = sampling_cameras(my_viewpoint_stack, opt.fastgs_score_cameras)
+                    camlist = sampling_cameras(train_cameras, opt.fastgs_score_cameras)
 
                     # The multiview consistent densification of fastgs
                     importance_score, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt, DENSIFY=True)                    
@@ -151,8 +148,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # In this stage, the model converge basically. So we can prune more aggressively without degrading rendering quality.
             # You can check the rendering results of 20K iterations in arxiv version (https://arxiv.org/abs/2511.04283), the rendering quality is already very good.
             if opt.final_prune_interval > 0 and iteration % opt.final_prune_interval == 0 and iteration > opt.final_prune_from_iter and iteration < opt.final_prune_until_iter:
-                my_viewpoint_stack = scene.getTrainCameras().copy()
-                camlist = sampling_cameras(my_viewpoint_stack, opt.fastgs_score_cameras)
+                camlist = sampling_cameras(train_cameras, opt.fastgs_score_cameras)
 
                 _, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt)                    
                 gaussians.final_prune_fastgs(min_opacity = opt.final_prune_min_opacity,

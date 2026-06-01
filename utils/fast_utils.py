@@ -11,6 +11,9 @@ def sampling_cameras(my_viewpoint_stack, num_cams):
     ''' Randomly sample a given number of cameras from the viewpoint stack'''
 
     num_cams = min(num_cams, len(my_viewpoint_stack))
+    if not isinstance(my_viewpoint_stack, list):
+        return [my_viewpoint_stack[index] for index in random.sample(range(len(my_viewpoint_stack)), num_cams)]
+
     camlist = []
     for _ in range(num_cams):
         loc = random.randint(0, len(my_viewpoint_stack) - 1)

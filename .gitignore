@@ -1,0 +1,17 @@
+.container_ws
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/build
+**/dist
+**/*.egg-info
+**/*.so
+data
+datasets
+outputs
+output
+runs
+wandb

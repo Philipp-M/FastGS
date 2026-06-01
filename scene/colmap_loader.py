@@ -168,10 +168,14 @@ def read_intrinsics_text(path):
                 elems = line.split()
                 camera_id = int(elems[0])
                 model = elems[1]
-                assert model == "PINHOLE", "While the loader support other types, the rest of the code assumes PINHOLE"
+                assert model in CAMERA_MODEL_NAMES, "Camera model not supported: {}".format(model)
                 width = int(elems[2])
                 height = int(elems[3])
                 params = np.array(tuple(map(float, elems[4:])))
+                expected_num_params = CAMERA_MODEL_NAMES[model].num_params
+                assert len(params) == expected_num_params, \
+                    "Camera model {} expects {} parameters, got {}".format(
+                        model, expected_num_params, len(params))
                 cameras[camera_id] = Camera(id=camera_id, model=model,
                                             width=width, height=height,
                                             params=params)

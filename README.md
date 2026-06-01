@@ -97,6 +97,29 @@ conda env create --file environment.yml
 conda activate fastgs
 ```
 
+### Docker Setup
+
+This repository also includes a Docker workflow similar to the LoDOfGaussians setup. The image uses the official PyTorch `1.12.1-cuda11.3-cudnn8-devel` base, matching the pinned PyTorch generation used by `environment.yml`.
+
+```shell
+# Build the image and compile the CUDA extensions into .container_ws
+scripts/docker.sh prepare
+
+# Open a shell inside the container
+scripts/docker.sh shell
+
+# Train, render, and evaluate single scenes
+scripts/docker.sh train /data/scene -- --eval --iterations 30000 -m /data/scene/output/fastgs
+scripts/docker.sh render /data/scene/output/fastgs -- --skip_train
+scripts/docker.sh metrics /data/scene/output/fastgs
+
+# Run the bundled benchmark scripts
+scripts/docker.sh train-base
+scripts/docker.sh train-big
+```
+
+Run `scripts/docker.sh prepare` again after dependency, Dockerfile, or CUDA architecture changes. The repo is mounted at `/workspace/FastGS`, and existing host paths passed to `train`, `render`, or `metrics` are mounted back at the same absolute path.
+
 ### 📂 Dataset Organization
 
 Organize your datasets in the following structure:
@@ -151,6 +174,24 @@ bash train_big.sh
   Percentage of scene extent (0--1) a point must exceed to be forcibly densified.
   #### --mult 
   Multiplier for the compact box to control the tile number of each splat
+  #### --importance_thresh
+  Multi-view importance count threshold used as an extra gate for densification, ```5``` by default. Lower values densify more.
+  #### --fastgs_score_cameras
+  Number of randomly sampled training cameras used for FastGS scoring during densification and pruning, ```10``` by default.
+  #### --densify_prune_min_opacity
+  Opacity threshold used by pruning inside the densification stage, ```0.005``` by default.
+  #### --densify_prune_max_screen_size
+  Screen-space size threshold used by pruning inside the densification stage after opacity reset, ```20``` by default.
+  #### --final_prune_from_iter
+  Iteration after which the separate FastGS final pruning stage may run, ```15000``` by default.
+  #### --final_prune_until_iter
+  Iteration before which the separate FastGS final pruning stage may run, ```30000``` by default.
+  #### --final_prune_interval
+  Interval for the separate FastGS final pruning stage, ```3000``` by default. Set to ```0``` to disable this pruning stage.
+  #### --final_prune_min_opacity
+  Opacity threshold for the separate FastGS final pruning stage, ```0.1``` by default.
+  #### --final_prune_score_thresh
+  Multi-view pruning score threshold for the separate FastGS final pruning stage, ```0.9``` by default. Higher values prune less.
   #### --source_path / -s
   Path to the source directory containing a COLMAP or Synthetic NeRF data set.
   #### --model_path / -m 

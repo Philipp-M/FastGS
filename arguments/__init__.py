@@ -26,16 +26,20 @@ class ParamGroup:
                 key = key[1:]
             t = type(value)
             value = value if not fill_none else None 
+            option_strings = ["--" + key]
+            if "_" in key:
+                option_strings.append("--" + key.replace("_", "-"))
             if shorthand:
+                option_strings.append("-" + key[0:1])
                 if t == bool:
-                    group.add_argument("--" + key, ("-" + key[0:1]), default=value, action="store_true")
+                    group.add_argument(*option_strings, default=value, action="store_true")
                 else:
-                    group.add_argument("--" + key, ("-" + key[0:1]), default=value, type=t)
+                    group.add_argument(*option_strings, default=value, type=t)
             else:
                 if t == bool:
-                    group.add_argument("--" + key, default=value, action="store_true")
+                    group.add_argument(*option_strings, default=value, action="store_true")
                 else:
-                    group.add_argument("--" + key, default=value, type=t)
+                    group.add_argument(*option_strings, default=value, type=t)
 
     def extract(self, args):
         group = GroupParams()
@@ -53,6 +57,7 @@ class ModelParams(ParamGroup):
         self._resolution = -1
         self._white_background = False
         self.data_device = "cuda"
+        self.lru_cache = "0"
         self.eval = False
         super().__init__(parser, "Loading Parameters", sentinel)
 

@@ -10,6 +10,7 @@
 #
 
 from scene.cameras import Camera
+from collections import OrderedDict
 import numpy as np
 import torch
 from PIL import Image
@@ -17,6 +18,39 @@ from utils.general_utils import PILtoTorch
 from utils.graphics_utils import fov2focal
 
 WARNED = False
+
+def parse_cache_size(size):
+    if size is None:
+        return 0
+    if isinstance(size, (int, float)):
+        return int(size)
+
+    text = str(size).strip().lower()
+    if text in ("", "0", "none", "off", "false"):
+        return 0
+
+    multipliers = {
+        "kib": 1024,
+        "kb": 1000,
+        "k": 1000,
+        "mib": 1024 ** 2,
+        "mb": 1000 ** 2,
+        "m": 1000 ** 2,
+        "gib": 1024 ** 3,
+        "gb": 1000 ** 3,
+        "g": 1000 ** 3,
+    }
+    for suffix, multiplier in multipliers.items():
+        if text.endswith(suffix):
+            return int(float(text[:-len(suffix)].strip()) * multiplier)
+    return int(float(text))
+
+def camera_cache_size(camera):
+    size = 0
+    for value in vars(camera).values():
+        if torch.is_tensor(value):
+            size += value.nelement() * value.element_size()
+    return size
 
 def loadCam(args, id, cam_info, resolution_scale):
     with Image.open(cam_info.image_path) as image_file:
@@ -76,12 +110,35 @@ class CameraDataset(torch.utils.data.Dataset):
         self.cam_infos = cam_infos
         self.resolution_scale = resolution_scale
         self.args = args
+        self.cache_limit = parse_cache_size(getattr(args, "lru_cache", 0))
+        self.cache = OrderedDict()
+        self.cache_size = 0
+        if self.cache_limit > 0:
+            print(f"Camera LRU cache enabled: {self.cache_limit / (1024 ** 3):.2f} GiB")
 
     def __len__(self):
         return len(self.cam_infos)
 
     def __getitem__(self, index):
-        return loadCam(self.args, index, self.cam_infos[index], self.resolution_scale)
+        if self.cache_limit <= 0:
+            return loadCam(self.args, index, self.cam_infos[index], self.resolution_scale)
+
+        if index in self.cache:
+            camera, size = self.cache.pop(index)
+            self.cache[index] = (camera, size)
+            return camera
+
+        camera = loadCam(self.args, index, self.cam_infos[index], self.resolution_scale)
+        size = camera_cache_size(camera)
+
+        if size <= self.cache_limit:
+            self.cache[index] = (camera, size)
+            self.cache_size += size
+            while self.cache_size > self.cache_limit and self.cache:
+                _, (_, evicted_size) = self.cache.popitem(last=False)
+                self.cache_size -= evicted_size
+
+        return camera
 
 def camera_to_JSON(id, camera : Camera):
     Rt = np.zeros((4, 4))

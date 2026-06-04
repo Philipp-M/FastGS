@@ -230,6 +230,8 @@ bash train_big.sh
   Space-separated iterations at which to store a checkpoint for continuing later, saved in the model directory.
   #### --start_checkpoint
   Path to a saved checkpoint to continue training from.
+  #### SIGUSR1 / SIGUSR2 saves
+  Send `SIGUSR1` or `SIGUSR2` to a running training process to save the current Gaussian PLY and a checkpoint without aborting training. The PLY is saved under `point_cloud/iteration_<iter>/point_cloud.ply`, and the checkpoint is saved as `chkpnt<iter>_signal.pth`.
   #### --quiet 
   Flag to omit any text written to standard out pipe. 
   #### --feature_lr

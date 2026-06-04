@@ -35,11 +35,17 @@ except ImportError:
 from utils.fast_utils import compute_gaussian_score_fastgs, sampling_cameras
 
 abort_signal_name = None
+save_signal_name = None
 
 
 def request_abort(signum, frame):
     global abort_signal_name
     abort_signal_name = signal.Signals(signum).name
+
+
+def request_signal_save(signum, frame):
+    global save_signal_name
+    save_signal_name = signal.Signals(signum).name
 
 
 def save_checkpoint(scene, gaussians, opt, iteration, suffix=""):
@@ -58,6 +64,17 @@ def handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_
         scene.save(iteration)
     if checkpoint_on_abort:
         save_checkpoint(scene, gaussians, opt, iteration, suffix="_abort")
+
+
+def handle_signal_save(scene, gaussians, opt, iteration):
+    global save_signal_name
+    signal_name = save_signal_name
+    save_signal_name = None
+
+    print(f"\n[ITER {iteration}] Save requested by {signal_name}.")
+    print(f"\n[ITER {iteration}] Saving Gaussians")
+    scene.save(iteration)
+    save_checkpoint(scene, gaussians, opt, iteration, suffix="_signal")
 
 
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, websockets, save_on_abort, checkpoint_on_abort):
@@ -93,6 +110,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if abort_signal_name is not None:
             handle_abort(scene, gaussians, opt, max(first_iter - 1, iteration - 1), save_on_abort, checkpoint_on_abort)
             return False
+        if save_signal_name is not None:
+            handle_signal_save(scene, gaussians, opt, max(first_iter - 1, iteration - 1))
 
         if websockets:
             if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(scene.getTrainCameras()):
@@ -233,6 +252,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if abort_signal_name is not None:
                 handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_abort)
                 return False
+            if save_signal_name is not None:
+                handle_signal_save(scene, gaussians, opt, iteration)
 
     # scene.save(iteration)
     print(f"Gaussian number: {gaussians._xyz.shape[0]}")
@@ -336,6 +357,10 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, request_abort)
     signal.signal(signal.SIGTERM, request_abort)
     signal.signal(signal.SIGABRT, request_abort)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, request_signal_save)
+    if hasattr(signal, "SIGUSR2"):
+        signal.signal(signal.SIGUSR2, request_signal_save)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     
     completed = training(

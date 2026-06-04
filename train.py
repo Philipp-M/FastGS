@@ -192,11 +192,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                                 importance_score = importance_score,
                                                 pruning_score = pruning_score)
                     print(
-                        "\n[ITER {}] Densify/prune: total {} -> {} | cloned {} | split {} -> +{} -{} | pruned {} / {} candidates "
+                        "\n[ITER {}] Densify/prune: total {} -> {} (delta {:+d}, +{} -{}) | cloned {} | split {} -> +{} -{} | pruned {} / {} candidates "
                         "(low_opacity {}, big_screen {}, big_world {})".format(
                             iteration,
                             densify_stats["before"],
                             densify_stats["after"],
+                            densify_stats["delta"],
+                            densify_stats["added"],
+                            densify_stats["removed"],
                             densify_stats["cloned"],
                             densify_stats["split"],
                             densify_stats["split_new"],

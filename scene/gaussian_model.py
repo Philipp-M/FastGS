@@ -548,12 +548,17 @@ class GaussianModel:
 
         torch.cuda.empty_cache()
         after_count = self.get_xyz.shape[0]
+        added_count = clones_selected + splits_selected * 2
+        removed_count = splits_selected + pruned_count
         return {
             "before": before_count,
             "cloned": clones_selected,
             "split": splits_selected,
             "split_new": splits_selected * 2,
             "split_removed_originals": splits_selected,
+            "added": added_count,
+            "removed": removed_count,
+            "delta": after_count - before_count,
             "prune_candidates": to_remove.item(),
             "pruned": pruned_count,
             "low_opacity_candidates": low_opacity_count,

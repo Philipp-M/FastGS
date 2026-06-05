@@ -91,3 +91,8 @@ class Scene:
 
     def getTestCameras(self, scale=1.0):
         return self.test_cameras[scale]
+
+    def clearCameraCaches(self):
+        for camera_set in (self.train_cameras, self.test_cameras):
+            for cameras in camera_set.values():
+                cameras.clear_cache()

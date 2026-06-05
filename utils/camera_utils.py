@@ -116,6 +116,10 @@ class CameraDataset(torch.utils.data.Dataset):
         if self.cache_limit > 0:
             print(f"Camera LRU cache enabled: {self.cache_limit / (1024 ** 3):.2f} GiB")
 
+    def clear_cache(self):
+        self.cache.clear()
+        self.cache_size = 0
+
     def __len__(self):
         return len(self.cam_infos)
 

@@ -38,6 +38,46 @@ abort_signal_name = None
 save_signal_name = None
 
 
+def parse_warm_upres_iterations(schedule_specs):
+    if not schedule_specs:
+        return [(1.0, 0, 1.0)]
+
+    schedule = []
+    for spec in schedule_specs:
+        try:
+            scale_text, iteration_text = spec.split(",", 1)
+            image_scale = float(scale_text)
+            iteration = int(iteration_text)
+        except ValueError as exc:
+            raise ValueError(
+                "Invalid --warm_upres_iterations entry '{}'. Expected SCALE,ITERATION, e.g. 0.25,500.".format(spec)
+            ) from exc
+
+        if image_scale <= 0.0:
+            raise ValueError("--warm_upres_iterations image scales must be greater than 0.")
+        if iteration < 0:
+            raise ValueError("--warm_upres_iterations iterations must be greater than or equal to 0.")
+
+        schedule.append((image_scale, iteration, 1.0 / image_scale))
+
+    schedule.sort(key=lambda entry: entry[1])
+    for idx in range(1, len(schedule)):
+        if schedule[idx][1] == schedule[idx - 1][1]:
+            raise ValueError("--warm_upres_iterations contains duplicate iteration {}.".format(schedule[idx][1]))
+
+    return schedule
+
+
+def active_warm_upres_scale(schedule, iteration):
+    active = schedule[0]
+    for entry in schedule:
+        if iteration >= entry[1]:
+            active = entry
+        else:
+            break
+    return active
+
+
 def request_abort(signum, frame):
     global abort_signal_name
     abort_signal_name = signal.Signals(signum).name
@@ -77,11 +117,18 @@ def handle_signal_save(scene, gaussians, opt, iteration):
     save_checkpoint(scene, gaussians, opt, iteration, suffix="_signal")
 
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, websockets, save_on_abort, checkpoint_on_abort):
+def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, websockets, save_on_abort, checkpoint_on_abort, warm_upres_iterations):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type)
-    scene = Scene(dataset, gaussians)
+    warm_upres_schedule = parse_warm_upres_iterations(warm_upres_iterations)
+    resolution_scales = sorted({entry[2] for entry in warm_upres_schedule})
+    print(
+        "Warm upres schedule: {}".format(
+            ", ".join("scale {} at iter {}".format(entry[0], entry[1]) for entry in warm_upres_schedule)
+        )
+    )
+    scene = Scene(dataset, gaussians, resolution_scales=resolution_scales)
     gaussians.training_setup(opt)
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
@@ -93,7 +140,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
 
-    train_cameras = scene.getTrainCameras()
+    active_image_scale, active_scale_iter, active_resolution_scale = active_warm_upres_scale(warm_upres_schedule, first_iter + 1)
+    print("\n[ITER {}] Active image scale: {} (from schedule iteration {})".format(first_iter + 1, active_image_scale, active_scale_iter))
+    train_cameras = scene.getTrainCameras(active_resolution_scale)
     viewpoint_indices = list(range(len(train_cameras)))
 
     # record time
@@ -107,6 +156,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     bg = torch.rand((3), device="cuda") if opt.random_background else background
 
     for iteration in range(first_iter, opt.iterations + 1):
+        image_scale, scale_iter, resolution_scale = active_warm_upres_scale(warm_upres_schedule, iteration)
+        if resolution_scale != active_resolution_scale:
+            active_image_scale = image_scale
+            active_scale_iter = scale_iter
+            active_resolution_scale = resolution_scale
+            scene.clearCameraCaches()
+            train_cameras = scene.getTrainCameras(active_resolution_scale)
+            viewpoint_indices = list(range(len(train_cameras)))
+            torch.cuda.empty_cache()
+            print("\n[ITER {}] Warm upres: switched to image scale {} (schedule iteration {}, LRU cache cleared)".format(
+                iteration, active_image_scale, active_scale_iter
+            ))
+
         if abort_signal_name is not None:
             handle_abort(scene, gaussians, opt, max(first_iter - 1, iteration - 1), save_on_abort, checkpoint_on_abort)
             return False
@@ -114,8 +176,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             handle_signal_save(scene, gaussians, opt, max(first_iter - 1, iteration - 1))
 
         if websockets:
-            if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(scene.getTrainCameras()):
-                cam = scene.getTrainCameras()[network_gui_ws.curr_id]
+            if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(train_cameras):
+                cam = train_cameras[network_gui_ws.curr_id]
                 net_image = render_fastgs(cam, gaussians, pipe, background, opt.mult, 1.0)["render"]
                 network_gui_ws.latest_width = cam.image_width
                 network_gui_ws.latest_height = cam.image_height
@@ -347,6 +409,13 @@ if __name__ == "__main__":
     parser.add_argument("--save_on_abort", "--save-on-abort", action="store_true", default=False)
     parser.add_argument("--websockets", action='store_true', default=False)
     parser.add_argument("--benchmark_dir", type=str, default=None)
+    parser.add_argument(
+        "--warm_upres_iterations",
+        "--warm-upres-iterations",
+        nargs="+",
+        default=None,
+        help="Image-scale warm-up schedule as SCALE,ITERATION entries, e.g. 0.25,0 0.5,250 1.0,500.",
+    )
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
     
@@ -377,7 +446,8 @@ if __name__ == "__main__":
         args.debug_from, 
         args.websockets,
         args.save_on_abort,
-        args.checkpoint_on_abort
+        args.checkpoint_on_abort,
+        args.warm_upres_iterations
     )
 
     # All done

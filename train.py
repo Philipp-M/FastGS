@@ -13,7 +13,6 @@ import torch
 import numpy as np
 import os, random, time
 import signal
-from random import randint
 from lpipsPyTorch import lpips
 from utils.loss_utils import l1_loss
 from fused_ssim import fused_ssim as fast_ssim
@@ -94,6 +93,21 @@ def save_checkpoint(scene, gaussians, opt, iteration, suffix=""):
     torch.save((gaussians.capture(opt.optimizer_type), iteration), checkpoint_path)
 
 
+def save_exception_snapshot(scene, gaussians, opt, iteration, exc):
+    print(f"\n[ITER {iteration}] Training failed: {exc}")
+    print(f"\n[ITER {iteration}] Saving emergency checkpoint and Gaussians before exiting")
+
+    try:
+        save_checkpoint(scene, gaussians, opt, iteration, suffix="_exception")
+    except Exception as checkpoint_exc:
+        print(f"\n[ITER {iteration}] Emergency checkpoint failed: {checkpoint_exc}")
+
+    try:
+        scene.save(iteration)
+    except Exception as save_exc:
+        print(f"\n[ITER {iteration}] Emergency Gaussian PLY save failed: {save_exc}")
+
+
 def handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_abort):
     print(f"\n[ITER {iteration}] Abort requested by {abort_signal_name}.")
     if not save_on_abort and not checkpoint_on_abort:
@@ -143,7 +157,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     active_image_scale, active_scale_iter, active_resolution_scale = active_warm_upres_scale(warm_upres_schedule, first_iter + 1)
     print("\n[ITER {}] Active image scale: {} (from schedule iteration {})".format(first_iter + 1, active_image_scale, active_scale_iter))
     train_cameras = scene.getTrainCameras(active_resolution_scale)
-    viewpoint_indices = list(range(len(train_cameras)))
 
     # record time
     optim_start = torch.cuda.Event(enable_timing=True)
@@ -155,170 +168,175 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     first_iter += 1
     bg = torch.rand((3), device="cuda") if opt.random_background else background
 
-    for iteration in range(first_iter, opt.iterations + 1):
-        image_scale, scale_iter, resolution_scale = active_warm_upres_scale(warm_upres_schedule, iteration)
-        if resolution_scale != active_resolution_scale:
-            active_image_scale = image_scale
-            active_scale_iter = scale_iter
-            active_resolution_scale = resolution_scale
-            scene.clearCameraCaches()
-            train_cameras = scene.getTrainCameras(active_resolution_scale)
-            viewpoint_indices = list(range(len(train_cameras)))
-            torch.cuda.empty_cache()
-            print("\n[ITER {}] Warm upres: switched to image scale {} (schedule iteration {}, LRU cache cleared)".format(
-                iteration, active_image_scale, active_scale_iter
-            ))
+    current_iteration = max(first_iter - 1, 0)
+    try:
+        for iteration in range(first_iter, opt.iterations + 1):
+            current_iteration = iteration
+            image_scale, scale_iter, resolution_scale = active_warm_upres_scale(warm_upres_schedule, iteration)
+            if resolution_scale != active_resolution_scale:
+                active_image_scale = image_scale
+                active_scale_iter = scale_iter
+                active_resolution_scale = resolution_scale
+                scene.clearCameraCaches()
+                train_cameras = scene.getTrainCameras(active_resolution_scale)
+                torch.cuda.empty_cache()
+                print("\n[ITER {}] Warm upres: switched to image scale {} (schedule iteration {}, camera buffers cleared)".format(
+                    iteration, active_image_scale, active_scale_iter
+                ))
 
-        if abort_signal_name is not None:
-            handle_abort(scene, gaussians, opt, max(first_iter - 1, iteration - 1), save_on_abort, checkpoint_on_abort)
-            return False
-        if save_signal_name is not None:
-            handle_signal_save(scene, gaussians, opt, max(first_iter - 1, iteration - 1))
+            if abort_signal_name is not None:
+                handle_abort(scene, gaussians, opt, max(first_iter - 1, iteration - 1), save_on_abort, checkpoint_on_abort)
+                return False
+            if save_signal_name is not None:
+                handle_signal_save(scene, gaussians, opt, max(first_iter - 1, iteration - 1))
 
-        if websockets:
-            if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(train_cameras):
-                cam = train_cameras[network_gui_ws.curr_id]
-                net_image = render_fastgs(cam, gaussians, pipe, background, opt.mult, 1.0)["render"]
-                network_gui_ws.latest_width = cam.image_width
-                network_gui_ws.latest_height = cam.image_height
-                network_gui_ws.latest_result = net_image_bytes = memoryview((torch.clamp(net_image, min=0, max=1.0) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy())
+            if websockets:
+                if network_gui_ws.curr_id >= 0 and network_gui_ws.curr_id < len(train_cameras):
+                    cam = train_cameras[network_gui_ws.curr_id]
+                    net_image = render_fastgs(cam, gaussians, pipe, background, opt.mult, 1.0)["render"]
+                    network_gui_ws.latest_width = cam.image_width
+                    network_gui_ws.latest_height = cam.image_height
+                    network_gui_ws.latest_result = net_image_bytes = memoryview((torch.clamp(net_image, min=0, max=1.0) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy())
 
-        iter_start.record()
-        
-        gaussians.update_learning_rate(iteration)
+            iter_start.record()
 
-        # Every 1000 its we increase the levels of SH up to a maximum degree
-        if iteration % 1000 == 0:
-            gaussians.oneupSHdegree()
+            gaussians.update_learning_rate(iteration)
 
-        # Pick a random Camera
-        if not viewpoint_indices:
-            viewpoint_indices = list(range(len(train_cameras)))
-        rand_idx = randint(0, len(viewpoint_indices) - 1)
-        viewpoint_cam = train_cameras[viewpoint_indices.pop(rand_idx)]
+            # Every 1000 its we increase the levels of SH up to a maximum degree
+            if iteration % 1000 == 0:
+                gaussians.oneupSHdegree()
 
-        # Render
-        if (iteration - 1) == debug_from:
-            pipe.debug = True
+            # Pick a random Camera
+            viewpoint_cam = train_cameras.next_random()
 
-        render_pkg = render_fastgs(viewpoint_cam, gaussians, pipe, bg, opt.mult)
-        image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+            # Render
+            if (iteration - 1) == debug_from:
+                pipe.debug = True
 
-        # Loss
-        gt_image = viewpoint_cam.original_image.cuda()
-        Ll1 = l1_loss(image, gt_image)
-        ssim_value = fast_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
-        loss.backward()
+            render_pkg = render_fastgs(viewpoint_cam, gaussians, pipe, bg, opt.mult)
+            image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
-        iter_end.record()
+            # Loss
+            gt_image = viewpoint_cam.original_image.cuda()
+            Ll1 = l1_loss(image, gt_image)
+            ssim_value = fast_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
+            loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+            loss.backward()
 
-        with torch.no_grad():
-            # Progress bar
-            ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
-            if iteration % 10 == 0:
-                progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}"})
-                progress_bar.update(10)
-            if iteration == opt.iterations:
-                progress_bar.close()
+            iter_end.record()
 
-            iter_time = iter_start.elapsed_time(iter_end)
-            # Log and save
-            # training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_time, testing_iterations, scene, render_fastgs, (pipe, background, opt.mult))
-            if (iteration in saving_iterations):
-                print("\n[ITER {}] Saving Gaussians".format(iteration))
-                scene.save(iteration)
+            with torch.no_grad():
+                # Progress bar
+                ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
+                if iteration % 10 == 0:
+                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}"})
+                    progress_bar.update(10)
+                if iteration == opt.iterations:
+                    progress_bar.close()
 
-            if (iteration in checkpoint_iterations):
-                save_checkpoint(scene, gaussians, opt, iteration)
-            
-            optim_start.record()
-            
-            # Densification
-            if iteration < opt.densify_until_iter:
-                # Keep track of max radii in image-space for pruning
-                gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
-                gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                iter_time = iter_start.elapsed_time(iter_end)
+                # Log and save
+                # training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_time, testing_iterations, scene, render_fastgs, (pipe, background, opt.mult))
+                if (iteration in saving_iterations):
+                    print("\n[ITER {}] Saving Gaussians".format(iteration))
+                    scene.save(iteration)
 
-                if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
-                    size_threshold = opt.densify_prune_max_screen_size if iteration > opt.opacity_reset_interval else None
+                if (iteration in checkpoint_iterations):
+                    save_checkpoint(scene, gaussians, opt, iteration)
+
+                optim_start.record()
+
+                # Densification
+                if iteration < opt.densify_until_iter:
+                    # Keep track of max radii in image-space for pruning
+                    gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
+                    gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+
+                    if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
+                        size_threshold = opt.densify_prune_max_screen_size if iteration > opt.opacity_reset_interval else None
+                        camlist = sampling_cameras(train_cameras, opt.fastgs_score_cameras)
+
+                        # The multiview consistent densification of fastgs
+                        importance_score, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt, DENSIFY=True)
+                        densify_stats = gaussians.densify_and_prune_fastgs(max_screen_size = size_threshold,
+                                                    min_opacity = opt.densify_prune_min_opacity,
+                                                    extent = scene.cameras_extent,
+                                                    radii=radii,
+                                                    args = opt,
+                                                    importance_score = importance_score,
+                                                    pruning_score = pruning_score)
+                        print(
+                            "\n[ITER {}] Densify/prune: total {} -> {} (delta {:+d}, +{} -{}) | cloned {} | split {} -> +{} -{} | pruned {} / {} candidates "
+                            "(low_opacity {}, big_screen {}, big_world {})".format(
+                                iteration,
+                                densify_stats["before"],
+                                densify_stats["after"],
+                                densify_stats["delta"],
+                                densify_stats["added"],
+                                densify_stats["removed"],
+                                densify_stats["cloned"],
+                                densify_stats["split"],
+                                densify_stats["split_new"],
+                                densify_stats["split_removed_originals"],
+                                densify_stats["pruned"],
+                                densify_stats["prune_candidates"],
+                                densify_stats["low_opacity_candidates"],
+                                densify_stats["big_screen_candidates"],
+                                densify_stats["big_world_candidates"],
+                            )
+                        )
+
+                    if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
+                        gaussians.reset_opacity()
+
+                # The multiview consistent pruning of fastgs. We do it every 3k iterations after 15k
+                # In this stage, the model converge basically. So we can prune more aggressively without degrading rendering quality.
+                # You can check the rendering results of 20K iterations in arxiv version (https://arxiv.org/abs/2511.04283), the rendering quality is already very good.
+                if opt.final_prune_interval > 0 and iteration % opt.final_prune_interval == 0 and iteration > opt.final_prune_from_iter and iteration < opt.final_prune_until_iter:
                     camlist = sampling_cameras(train_cameras, opt.fastgs_score_cameras)
 
-                    # The multiview consistent densification of fastgs
-                    importance_score, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt, DENSIFY=True)                    
-                    densify_stats = gaussians.densify_and_prune_fastgs(max_screen_size = size_threshold, 
-                                                min_opacity = opt.densify_prune_min_opacity,
-                                                extent = scene.cameras_extent, 
-                                                radii=radii,
-                                                args = opt,
-                                                importance_score = importance_score,
-                                                pruning_score = pruning_score)
+                    _, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt)
+                    final_prune_stats = gaussians.final_prune_fastgs(min_opacity = opt.final_prune_min_opacity,
+                                                 pruning_score = pruning_score,
+                                                 score_thresh = opt.final_prune_score_thresh)
                     print(
-                        "\n[ITER {}] Densify/prune: total {} -> {} (delta {:+d}, +{} -{}) | cloned {} | split {} -> +{} -{} | pruned {} / {} candidates "
-                        "(low_opacity {}, big_screen {}, big_world {})".format(
+                        "\n[ITER {}] Final prune: total {} -> {} | pruned {} "
+                        "(low_opacity {}, score {})".format(
                             iteration,
-                            densify_stats["before"],
-                            densify_stats["after"],
-                            densify_stats["delta"],
-                            densify_stats["added"],
-                            densify_stats["removed"],
-                            densify_stats["cloned"],
-                            densify_stats["split"],
-                            densify_stats["split_new"],
-                            densify_stats["split_removed_originals"],
-                            densify_stats["pruned"],
-                            densify_stats["prune_candidates"],
-                            densify_stats["low_opacity_candidates"],
-                            densify_stats["big_screen_candidates"],
-                            densify_stats["big_world_candidates"],
+                            final_prune_stats["before"],
+                            final_prune_stats["after"],
+                            final_prune_stats["pruned"],
+                            final_prune_stats["low_opacity"],
+                            final_prune_stats["score"],
                         )
                     )
 
-                if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
-                    gaussians.reset_opacity()
+                # Optimization step
+                if iteration < opt.iterations:
+                    if opt.optimizer_type == "default":
+                        gaussians.optimizer_step(iteration)
+                    elif opt.optimizer_type == "sparse_adam":
+                        visible = radii > 0
+                        gaussians.optimizer.step(visible, radii.shape[0])
+                        gaussians.optimizer.zero_grad(set_to_none = True)
 
-            # The multiview consistent pruning of fastgs. We do it every 3k iterations after 15k
-            # In this stage, the model converge basically. So we can prune more aggressively without degrading rendering quality.
-            # You can check the rendering results of 20K iterations in arxiv version (https://arxiv.org/abs/2511.04283), the rendering quality is already very good.
-            if opt.final_prune_interval > 0 and iteration % opt.final_prune_interval == 0 and iteration > opt.final_prune_from_iter and iteration < opt.final_prune_until_iter:
-                camlist = sampling_cameras(train_cameras, opt.fastgs_score_cameras)
+                # record time
+                optim_end.record()
+                torch.cuda.synchronize()
+                optim_time = optim_start.elapsed_time(optim_end)
+                total_time += (iter_time + optim_time) / 1e3
 
-                _, pruning_score = compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, opt)                    
-                final_prune_stats = gaussians.final_prune_fastgs(min_opacity = opt.final_prune_min_opacity,
-                                             pruning_score = pruning_score,
-                                             score_thresh = opt.final_prune_score_thresh)
-                print(
-                    "\n[ITER {}] Final prune: total {} -> {} | pruned {} "
-                    "(low_opacity {}, score {})".format(
-                        iteration,
-                        final_prune_stats["before"],
-                        final_prune_stats["after"],
-                        final_prune_stats["pruned"],
-                        final_prune_stats["low_opacity"],
-                        final_prune_stats["score"],
-                    )
-                )
-        
-            # Optimization step
-            if iteration < opt.iterations:
-                if opt.optimizer_type == "default":
-                    gaussians.optimizer_step(iteration)
-                elif opt.optimizer_type == "sparse_adam":
-                    visible = radii > 0
-                    gaussians.optimizer.step(visible, radii.shape[0])
-                    gaussians.optimizer.zero_grad(set_to_none = True)
+                if abort_signal_name is not None:
+                    handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_abort)
+                    return False
+                if save_signal_name is not None:
+                    handle_signal_save(scene, gaussians, opt, iteration)
 
-            # record time
-            optim_end.record()
-            torch.cuda.synchronize()
-            optim_time = optim_start.elapsed_time(optim_end)
-            total_time += (iter_time + optim_time) / 1e3
-
-            if abort_signal_name is not None:
-                handle_abort(scene, gaussians, opt, iteration, save_on_abort, checkpoint_on_abort)
-                return False
-            if save_signal_name is not None:
-                handle_signal_save(scene, gaussians, opt, iteration)
+    except Exception as exc:
+        save_exception_snapshot(scene, gaussians, opt, current_iteration, exc)
+        raise
+    finally:
+        scene.stopCameraPreloaders()
 
     # scene.save(iteration)
     print(f"Gaussian number: {gaussians._xyz.shape[0]}")

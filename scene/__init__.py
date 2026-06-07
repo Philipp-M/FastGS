@@ -70,7 +70,7 @@ class Scene:
 
         for resolution_scale in resolution_scales:
             print("Making Training Camera Dataset")
-            self.train_cameras[resolution_scale] = CameraDataset(scene_info.train_cameras, resolution_scale, args)
+            self.train_cameras[resolution_scale] = CameraDataset(scene_info.train_cameras, resolution_scale, args, preload=True)
             print("Making Test Camera Dataset")
             self.test_cameras[resolution_scale] = CameraDataset(scene_info.test_cameras, resolution_scale, args)
 
@@ -87,7 +87,9 @@ class Scene:
         self.gaussians.save_ply(os.path.join(point_cloud_path, "point_cloud.ply"))
 
     def getTrainCameras(self, scale=1.0):
-        return self.train_cameras[scale]
+        cameras = self.train_cameras[scale]
+        cameras.start_preloading()
+        return cameras
 
     def getTestCameras(self, scale=1.0):
         return self.test_cameras[scale]
@@ -95,4 +97,8 @@ class Scene:
     def clearCameraCaches(self):
         for camera_set in (self.train_cameras, self.test_cameras):
             for cameras in camera_set.values():
-                cameras.clear_cache()
+                cameras.clear_buffers()
+
+    def stopCameraPreloaders(self):
+        for cameras in self.train_cameras.values():
+            cameras.stop_preloading()

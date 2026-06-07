@@ -11,6 +11,7 @@
 
 from scene.cameras import Camera
 from collections import deque
+import gc
 import io
 import numpy as np
 import random
@@ -276,6 +277,7 @@ class CameraDataset(torch.utils.data.Dataset):
             self.ready_counts.clear()
             self.preload_error = None
             self.preload_profile = self._new_preload_profile()
+        gc.collect()
 
     def __len__(self):
         return len(self.cam_infos)

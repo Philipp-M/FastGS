@@ -39,6 +39,7 @@ class Scene:
 
         self.train_cameras = {}
         self.test_cameras = {}
+        self.active_train_scale = None
 
         if os.path.exists(os.path.join(args.source_path, "sparse")):
             scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval)
@@ -87,6 +88,15 @@ class Scene:
         self.gaussians.save_ply(os.path.join(point_cloud_path, "point_cloud.ply"))
 
     def getTrainCameras(self, scale=1.0):
+        return self.train_cameras[scale]
+
+    def setActiveTrainCameraScale(self, scale=1.0):
+        if self.active_train_scale != scale:
+            for train_scale, cameras in self.train_cameras.items():
+                if train_scale != scale:
+                    cameras.clear_buffers()
+            self.active_train_scale = scale
+
         cameras = self.train_cameras[scale]
         cameras.start_preloading()
         return cameras
@@ -95,6 +105,7 @@ class Scene:
         return self.test_cameras[scale]
 
     def clearCameraCaches(self):
+        self.active_train_scale = None
         for camera_set in (self.train_cameras, self.test_cameras):
             for cameras in camera_set.values():
                 cameras.clear_buffers()

@@ -57,7 +57,7 @@ class ModelParams(ParamGroup):
         self._resolution = -1
         self._white_background = False
         self.data_device = "cuda"
-        self.preload_buffer = "40g"
+        self.preload_buffer = "25g"
         self.preload_raw_buffer = "1g"
         self.preload_decode_workers = 4
         self.preload_profile_interval = 20000

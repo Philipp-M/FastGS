@@ -156,7 +156,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     active_image_scale, active_scale_iter, active_resolution_scale = active_warm_upres_scale(warm_upres_schedule, first_iter + 1)
     print("\n[ITER {}] Active image scale: {} (from schedule iteration {})".format(first_iter + 1, active_image_scale, active_scale_iter))
-    train_cameras = scene.getTrainCameras(active_resolution_scale)
+    train_cameras = scene.setActiveTrainCameraScale(active_resolution_scale)
 
     # record time
     optim_start = torch.cuda.Event(enable_timing=True)
@@ -168,6 +168,25 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     first_iter += 1
     bg = torch.rand((3), device="cuda") if opt.random_background else background
 
+    viewpoint_cam = None
+    render_pkg = None
+    image = None
+    viewspace_point_tensor = None
+    visibility_filter = None
+    radii = None
+    gt_image = None
+    Ll1 = None
+    ssim_value = None
+    loss = None
+    cam = None
+    net_image = None
+    net_image_bytes = None
+    camlist = None
+    importance_score = None
+    pruning_score = None
+    densify_stats = None
+    final_prune_stats = None
+
     current_iteration = max(first_iter - 1, 0)
     try:
         for iteration in range(first_iter, opt.iterations + 1):
@@ -177,9 +196,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 active_image_scale = image_scale
                 active_scale_iter = scale_iter
                 active_resolution_scale = resolution_scale
+                viewpoint_cam = None
+                render_pkg = None
+                image = None
+                viewspace_point_tensor = None
+                visibility_filter = None
+                radii = None
+                gt_image = None
+                Ll1 = None
+                ssim_value = None
+                loss = None
+                cam = None
+                net_image = None
+                net_image_bytes = None
+                camlist = None
+                importance_score = None
+                pruning_score = None
+                densify_stats = None
+                final_prune_stats = None
                 scene.clearCameraCaches()
-                train_cameras = scene.getTrainCameras(active_resolution_scale)
                 torch.cuda.empty_cache()
+                train_cameras = scene.setActiveTrainCameraScale(active_resolution_scale)
                 print("\n[ITER {}] Warm upres: switched to image scale {} (schedule iteration {}, camera buffers cleared)".format(
                     iteration, active_image_scale, active_scale_iter
                 ))
@@ -336,7 +373,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         save_exception_snapshot(scene, gaussians, opt, current_iteration, exc)
         raise
     finally:
-        scene.stopCameraPreloaders()
+        scene.clearCameraCaches()
+        torch.cuda.empty_cache()
 
     # scene.save(iteration)
     print(f"Gaussian number: {gaussians._xyz.shape[0]}")
